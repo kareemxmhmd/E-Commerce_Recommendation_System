@@ -1,10 +1,16 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
+import sys
 from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.predict import Recommender
 
@@ -72,6 +78,15 @@ class RecommendResponse(BaseModel):
     recommendations: List[RecommendedItem]
 
 
+@app.get("/")
+def root() -> dict:
+    return {
+        "message": "E-Commerce Recommendation API is running",
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
 @app.get("/health")
 def health_check() -> dict:
     svc = _get_recommender()
@@ -131,3 +146,9 @@ def predict_items(payload: PredictRequest) -> List[RecommendedItem]:
             detail="None of the candidate_item_ids exist in the catalog.",
         )
     return [RecommendedItem(**item) for item in ranked]
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("api.main:app", host="127.0.0.1", port=8000, reload=False)
