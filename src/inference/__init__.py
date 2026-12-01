@@ -1,3 +1,3 @@
-from src.inference.predictor import ProductionRecommender
+from src.inference.predictor import RecommendedItem, RecommenderPredictor
 
-__all__ = ["ProductionRecommender"]
+__all__ = ["RecommendedItem", "RecommenderPredictor"]

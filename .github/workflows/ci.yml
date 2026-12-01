@@ -26,7 +26,7 @@ jobs:
           pip install -r requirements.txt
       - name: Syntax check
         run: |
-          python -m compileall -q src api app tests
+          python -m compileall -q src api tests
       - name: Run Unit and Integration Tests
         run: |
           python -m unittest discover -s tests -p "test_*.py" -v

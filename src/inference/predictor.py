@@ -1,331 +1,297 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import logging
 from typing import Any
-import numpy as np
 
-from src.config import PathsConfig, RerankConfig
+import keras
+import numpy as np
+import polars as pl
+
+from src.config import PathsConfig
 from src.data.loader import ProcessedDatasetBundle, load_processed_datasets
+import src.data.preprocessing  # noqa: F401 - registers custom Keras layers
 from src.models.baseline import PopularityBaseline
-from src.models.reranker import CatalogReranker, RankedCandidate
 
 logger = logging.getLogger(__name__)
 
 
-def _relu(x: np.ndarray) -> np.ndarray:
-  return np.maximum(0.0, x)
+@dataclass
+class RecommendedItem:
+    """Single recommended item returned by the predictor."""
+
+    item_id: int
+    title: str
+    category_id: int
+    category_name: str
+    brand: str
+    price: float
+    seller_id: int
+    seller_name: str
+    stock: int
+    score: float
+    source: str = "keras_dense_nn"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "title": self.title,
+            "category_id": self.category_id,
+            "category_name": self.category_name,
+            "brand": self.brand,
+            "price": round(self.price, 2),
+            "seller_id": self.seller_id,
+            "seller_name": self.seller_name,
+            "stock": self.stock,
+            "score": round(self.score, 6),
+            "source": self.source,
+        }
 
 
-def _sigmoid(x: np.ndarray) -> np.ndarray:
-  return 1.0 / (1.0 + np.exp(-np.clip(x, -30.0, 30.0)))
+class RecommenderPredictor:
+    """Simple Keras inference wrapper with popularity fallback for cold-start users."""
 
+    def __init__(self, paths: PathsConfig | None = None) -> None:
+        self.paths = paths or PathsConfig()
+        self.model: keras.Model | None = None
+        self.bundle: ProcessedDatasetBundle | None = None
+        self.baseline: PopularityBaseline | None = None
 
-class ProductionRecommender:
+        self.user_profiles: dict[int, dict[str, Any]] = {}
+        self.user_seen_items: dict[int, set[int]] = {}
+        self.catalog_map: dict[int, dict[str, Any]] = {}
+        self.item_id_to_idx: dict[int, int] = {}
 
-  def __init__(
-      self,
-      paths: PathsConfig | None = None,
-      rerank_config: RerankConfig | None = None,
-  ) -> None:
-    self.paths = paths or PathsConfig()
-    self.rerank_config = rerank_config or RerankConfig()
-    self.bundle: ProcessedDatasetBundle | None = None
-    self.baseline: PopularityBaseline | None = None
-    self.reranker: CatalogReranker | None = None
+        # Pre-built NumPy arrays for all catalog items to make batch scoring fast
+        self._item_ids: np.ndarray | None = None
+        self._item_category_ids: np.ndarray | None = None
+        self._item_seller_ids: np.ndarray | None = None
+        self._item_log_prices: np.ndarray | None = None
+        self._item_ctrs: np.ndarray | None = None
+        self._item_ratings: np.ndarray | None = None
+        self._in_stock_mask: np.ndarray | None = None
 
-    self.user_id_to_idx: dict[int, int] = {}
-    self.item_id_to_idx: dict[int, int] = {}
-    self.user_embeddings: np.ndarray | None = None
-    self.item_embeddings: np.ndarray | None = None
-    self.item_ids: np.ndarray | None = None
-    self.in_stock_mask: np.ndarray | None = None
+        self.metadata: dict[str, Any] = {}
 
-    self.mlp_0_w: np.ndarray | None = None
-    self.mlp_0_b: np.ndarray | None = None
-    self.mlp_1_w: np.ndarray | None = None
-    self.mlp_1_b: np.ndarray | None = None
-    self.logit_w: np.ndarray | None = None
-    self.logit_b: np.ndarray | None = None
-    self.pos_bias_w: np.ndarray | None = None
+    def load(self) -> RecommenderPredictor:
+        """Load processed catalog/users, popularity baseline, and trained .keras model."""
+        model_path = self.paths.models_dir / "keras_recommender.keras"
+        if not model_path.exists():
+            raise FileNotFoundError(
+                f"Trained Keras model not found at {model_path}. "
+                "Run `python -m src.training.train` first."
+            )
 
-    self.user_profiles: dict[int, dict[str, Any]] = {}
-    self.user_seen_items: dict[int, set[int]] = {}
-    self.city_mean_embeddings: dict[str, np.ndarray] = {}
-    self.global_mean_user_embedding: np.ndarray | None = None
-    self.metadata: dict[str, Any] = {}
-
-  def load(self) -> ProductionRecommender:
-
-    self.bundle = load_processed_datasets(self.paths.processed_dir)
-    self.baseline = PopularityBaseline().fit(
-        train_interactions=self.bundle.train_interactions,
-        items_enriched=self.bundle.items_enriched,
-        users_enriched=self.bundle.users_enriched,
-    )
-    self.reranker = CatalogReranker(
-        items_enriched=self.bundle.items_enriched,
-        config=self.rerank_config,
-    )
-    self.user_seen_items = self.baseline.user_seen_items
-
-    for row in self.bundle.users_enriched.iter_rows(named=True):
-      self.user_profiles[int(row["user_id"])] = dict(row)
-
-    bundle_path = self.paths.models_dir / "serving_bundle.npz"
-    meta_path = self.paths.models_dir / "model_metadata.json"
-    if not bundle_path.exists():
-      raise FileNotFoundError(
-          f"Trained serving bundle not found at {bundle_path}. Run"
-          " `python -m src.training.train` first."
-      )
-
-    npz = np.load(bundle_path)
-    user_ids = npz["user_ids"].astype(np.int64)
-    item_ids = npz["item_ids"].astype(np.int64)
-    self.user_embeddings = npz["user_embeddings"].astype(np.float32)
-    self.item_embeddings = npz["item_embeddings"].astype(np.float32)
-    self.item_ids = item_ids
-
-    self.user_id_to_idx = {int(uid): idx for idx, uid in enumerate(user_ids)}
-    self.item_id_to_idx = {int(iid): idx for idx, iid in enumerate(item_ids)}
-
-    self.mlp_0_w = npz["mlp_0_w"].astype(np.float32)
-    self.mlp_0_b = npz["mlp_0_b"].astype(np.float32)
-    self.mlp_1_w = npz["mlp_1_w"].astype(np.float32)
-    self.mlp_1_b = npz["mlp_1_b"].astype(np.float32)
-    self.logit_w = npz["logit_w"].astype(np.float32)
-    self.logit_b = npz["logit_b"].astype(np.float32)
-    self.pos_bias_w = npz["pos_bias_w"].astype(np.float32)
-
-    in_stock_set = self.baseline.in_stock_items
-    self.in_stock_mask = np.array(
-        [int(iid) in in_stock_set for iid in item_ids], dtype=bool
-    )
-
-    self.global_mean_user_embedding = np.mean(self.user_embeddings, axis=0)
-    city_buckets: dict[str, list[np.ndarray]] = {}
-    for uid, profile in self.user_profiles.items():
-      if not profile.get("is_cold_start_user", False) and uid in self.user_id_to_idx:
-        c = str(profile.get("city", "unknown"))
-        city_buckets.setdefault(c, []).append(
-            self.user_embeddings[self.user_id_to_idx[uid]]
+        self.model = keras.models.load_model(model_path)
+        self.bundle = load_processed_datasets(self.paths.processed_dir)
+        self.baseline = PopularityBaseline().fit(
+            train_interactions=self.bundle.train_interactions,
+            items_enriched=self.bundle.items_enriched,
+            users_enriched=self.bundle.users_enriched,
         )
-    for c, vecs in city_buckets.items():
-      mean_v = np.mean(np.stack(vecs, axis=0), axis=0)
-      norm = max(float(np.linalg.norm(mean_v)), 1e-8)
-      self.city_mean_embeddings[c] = (mean_v / norm).astype(np.float32)
+        self.user_seen_items = self.baseline.user_seen_items
 
-    if meta_path.exists():
-      with meta_path.open("r", encoding="utf-8") as f:
-        self.metadata = json.load(f)
+        for row in self.bundle.users_enriched.iter_rows(named=True):
+            self.user_profiles[int(row["user_id"])] = dict(row)
 
-    logger.info(
-        "Loaded ProductionRecommender: %d users, %d items",
-        len(self.user_id_to_idx),
-        len(self.item_id_to_idx),
-    )
-    return self
+        items_df = self.bundle.items_enriched.sort("item_id")
+        self._item_ids = items_df["item_id"].to_numpy().astype(np.int64)
+        self._item_category_ids = items_df["category_id"].to_numpy().astype(np.int64)
+        self._item_seller_ids = items_df["seller_id"].to_numpy().astype(np.int64)
+        self._item_log_prices = items_df["log_price"].to_numpy().astype(np.float32)
+        self._item_ctrs = items_df["train_smoothed_ctr"].to_numpy().astype(np.float32)
+        self._item_ratings = items_df["train_avg_rating"].to_numpy().astype(np.float32)
+        self._in_stock_mask = (items_df["stock"].to_numpy() > 0)
 
-  def _get_user_vector(
-      self,
-      user_id: int | None,
-      city: str | None = None,
-  ) -> tuple[np.ndarray, bool]:
+        self.item_id_to_idx = {int(iid): idx for idx, iid in enumerate(self._item_ids)}
+        for row in items_df.iter_rows(named=True):
+            self.catalog_map[int(row["item_id"])] = dict(row)
 
-    assert self.user_embeddings is not None
-    assert self.global_mean_user_embedding is not None
+        meta_path = self.paths.models_dir / "model_metadata.json"
+        if meta_path.exists():
+            with meta_path.open("r", encoding="utf-8") as f:
+                self.metadata = json.load(f)
 
-    if user_id is not None and int(user_id) in self.user_id_to_idx:
-      profile = self.user_profiles.get(int(user_id), {})
-      is_cold = bool(profile.get("is_cold_start_user", False))
-      if not is_cold:
-        return self.user_embeddings[self.user_id_to_idx[int(user_id)]], False
-      city = city or str(profile.get("city", ""))
+        logger.info(
+            "Loaded RecommenderPredictor: %d users, %d items",
+            len(self.user_profiles),
+            len(self.catalog_map),
+        )
+        return self
 
-    if city and city in self.city_mean_embeddings:
-      return self.city_mean_embeddings[city], True
+    def is_cold_start_user(self, user_id: int | None) -> bool:
+        if user_id is None:
+            return True
+        profile = self.user_profiles.get(int(user_id))
+        if profile is None:
+            return True
+        return bool(profile.get("is_cold_start_user", False))
 
-    return self.global_mean_user_embedding, True
+    def _resolve_user_features(
+        self,
+        user_id: int | None,
+        city: str | None = None,
+        device: str | None = None,
+        language: str | None = None,
+    ) -> tuple[int, str, str, str]:
+        profile = self.user_profiles.get(int(user_id), {}) if user_id is not None else {}
+        uid = int(user_id) if user_id is not None else 0
+        u_city = city or str(profile.get("city", "unknown"))
+        u_device = device or str(profile.get("device", "unknown"))
+        u_lang = language or str(profile.get("language", "en"))
+        return uid, u_city, u_device, u_lang
 
-  def score_candidates_mlp(
-      self,
-      user_vec: np.ndarray,
-      candidate_indices: np.ndarray,
-      position: int = 1,
-  ) -> np.ndarray:
+    def score_items(
+        self,
+        user_id: int | None,
+        item_indices: np.ndarray,
+        city: str | None = None,
+        device: str | None = None,
+        language: str | None = None,
+    ) -> np.ndarray:
+        """Run Keras model.predict() on the requested item indices for a user."""
+        assert self.model is not None
+        assert self._item_ids is not None
+        assert self._item_category_ids is not None
+        assert self._item_seller_ids is not None
+        assert self._item_log_prices is not None
+        assert self._item_ctrs is not None
+        assert self._item_ratings is not None
 
-    assert self.item_embeddings is not None
-    assert self.mlp_0_w is not None and self.mlp_0_b is not None
-    assert self.mlp_1_w is not None and self.mlp_1_b is not None
-    assert self.logit_w is not None and self.logit_b is not None
-    assert self.pos_bias_w is not None
+        n = len(item_indices)
+        if n == 0:
+            return np.array([], dtype=np.float32)
 
-    item_vecs = self.item_embeddings[candidate_indices]  # (N, D)
-    u_tiled = np.broadcast_to(
-        user_vec.reshape(1, -1), item_vecs.shape
-    ).astype(np.float32)
-    hadamard = u_tiled * item_vecs
-    dot_sim = np.sum(hadamard, axis=-1, keepdims=True)
-
-    features = np.concatenate([u_tiled, item_vecs, hadamard, dot_sim], axis=-1)
-    h0 = _relu(features @ self.mlp_0_w + self.mlp_0_b)
-    h1 = _relu(h0 @ self.mlp_1_w + self.mlp_1_b)
-    rel_logit = (h1 @ self.logit_w + self.logit_b).reshape(-1)
-
-    pos_idx = int(np.clip(position, 1, len(self.pos_bias_w) - 1))
-    pos_logit = float(self.pos_bias_w[pos_idx, 0])
-    return _sigmoid(rel_logit + pos_logit)
-
-  def retrieve_two_tower(
-      self,
-      user_id: int | None = None,
-      top_k: int = 10,
-      city: str | None = None,
-      exclude_seen: bool = True,
-  ) -> list[int]:
-
-    assert self.item_embeddings is not None and self.item_ids is not None
-    assert self.in_stock_mask is not None and self.baseline is not None
-
-    user_vec, is_cold = self._get_user_vector(user_id=user_id, city=city)
-    if is_cold:
-      return self.baseline.recommend(
-          user_id=user_id, top_k=top_k, city=city, exclude_seen=exclude_seen
-      )
-
-    dots = self.item_embeddings @ user_vec
-    dots = np.where(self.in_stock_mask, dots, -1e9)
-
-    seen = self.user_seen_items.get(int(user_id), set()) if (exclude_seen and user_id is not None) else set()
-    top_indices = np.argsort(dots)[::-1]
-    results: list[int] = []
-    for idx in top_indices:
-      iid = int(self.item_ids[idx])
-      if iid in seen:
-        continue
-      results.append(iid)
-      if len(results) >= top_k:
-        break
-    return results
-
-  def recommend(
-      self,
-      user_id: int | None = None,
-      top_k: int = 10,
-      retrieval_candidates: int = 100,
-      serving_position: int = 1,
-      city: str | None = None,
-      device: str | None = None,
-      language: str | None = None,
-      exclude_seen: bool = True,
-      filter_out_of_stock: bool = True,
-      apply_diversity_rerank: bool = True,
-  ) -> list[RankedCandidate]:
-
-    assert self.item_embeddings is not None and self.item_ids is not None
-    assert self.baseline is not None and self.reranker is not None
-
-    user_vec, is_cold = self._get_user_vector(user_id=user_id, city=city)
-    seen = (
-        self.user_seen_items.get(int(user_id), set())
-        if (exclude_seen and user_id is not None)
-        else set()
-    )
-
-    dots = self.item_embeddings @ user_vec
-    if filter_out_of_stock and self.in_stock_mask is not None:
-      dots = np.where(self.in_stock_mask, dots, -1e9)
-
-    n_cand = max(retrieval_candidates, top_k * 4)
-    top_cand_indices = np.argsort(dots)[::-1][:n_cand]
-
-    if is_cold:
-      pop_ids = self.baseline.recommend(
-          user_id=user_id,
-          top_k=n_cand,
-          city=city,
-          language=language,
-          exclude_seen=exclude_seen,
-      )
-      pop_indices = np.array(
-          [self.item_id_to_idx[iid] for iid in pop_ids if iid in self.item_id_to_idx],
-          dtype=np.int64,
-      )
-      if len(pop_indices) > 0:
-        top_cand_indices = np.unique(
-            np.concatenate([pop_indices[: n_cand // 2], top_cand_indices[: n_cand // 2]])
+        uid, u_city, u_device, u_lang = self._resolve_user_features(
+            user_id=user_id, city=city, device=device, language=language
         )
 
-    mlp_scores = self.score_candidates_mlp(
-        user_vec=user_vec,
-        candidate_indices=top_cand_indices,
-        position=serving_position,
-    )
-    cand_item_ids = [int(self.item_ids[idx]) for idx in top_cand_indices]
+        inputs = {
+            "user_id": np.full(n, uid, dtype=np.int64),
+            "city": np.full(n, u_city, dtype=object),
+            "device": np.full(n, u_device, dtype=object),
+            "language": np.full(n, u_lang, dtype=object),
+            "item_id": self._item_ids[item_indices],
+            "category_id": self._item_category_ids[item_indices],
+            "seller_id": self._item_seller_ids[item_indices],
+            "log_price": self._item_log_prices[item_indices],
+            "train_smoothed_ctr": self._item_ctrs[item_indices],
+            "train_avg_rating": self._item_ratings[item_indices],
+        }
+        preds = self.model.predict(inputs, batch_size=2048, verbose=0)
+        return np.asarray(preds, dtype=np.float32).reshape(-1)
 
-    if is_cold:
-      pop_scores = np.array(
-          [self.baseline.item_scores.get(iid, 0.0) for iid in cand_item_ids],
-          dtype=np.float32,
-      )
-      final_scores = (0.55 * mlp_scores + 0.45 * pop_scores).tolist()
-      stage_name = "cold_start_hybrid_nn"
-    else:
-      final_scores = mlp_scores.tolist()
-      stage_name = (
-          "keras_nn_debiased"
-          if serving_position == 1
-          else f"keras_nn_pos_{serving_position}"
-      )
+    def predict_for_items(
+        self,
+        user_id: int | None,
+        candidate_item_ids: list[int],
+        city: str | None = None,
+        device: str | None = None,
+        language: str | None = None,
+    ) -> list[RecommendedItem]:
+        """Score and rank an explicit list of candidate item IDs."""
+        valid_ids = [int(iid) for iid in candidate_item_ids if int(iid) in self.item_id_to_idx]
+        if not valid_ids:
+            return []
 
-    if apply_diversity_rerank:
-      return self.reranker.rerank(
-          candidate_ids=cand_item_ids,
-          candidate_scores=final_scores,
-          seen_items=seen,
-          top_k=top_k,
-          filter_out_of_stock=filter_out_of_stock,
-          stage_label=stage_name,
-      )
+        indices = np.array([self.item_id_to_idx[iid] for iid in valid_ids], dtype=np.int64)
+        scores = self.score_items(
+            user_id=user_id,
+            item_indices=indices,
+            city=city,
+            device=device,
+            language=language,
+        )
 
-    return self.reranker.rerank(
-        candidate_ids=cand_item_ids,
-        candidate_scores=final_scores,
-        seen_items=seen,
-        top_k=top_k,
-        filter_out_of_stock=filter_out_of_stock,
-        max_items_per_seller=top_k,
-        max_items_per_leaf_category=top_k,
-        stage_label=stage_name,
-    )
+        paired = sorted(zip(valid_ids, scores.tolist()), key=lambda x: x[1], reverse=True)
+        return [
+            self._build_item(iid, score, source="keras_dense_nn")
+            for iid, score in paired
+        ]
 
-  def similar_items(
-      self, item_id: int, top_k: int = 10, filter_out_of_stock: bool = True
-  ) -> list[RankedCandidate]:
+    def recommend(
+        self,
+        user_id: int | None = None,
+        top_k: int = 10,
+        exclude_seen: bool = True,
+        filter_out_of_stock: bool = True,
+        city: str | None = None,
+        device: str | None = None,
+        language: str | None = None,
+    ) -> list[RecommendedItem]:
+        """Return top-K recommended items for a user."""
+        assert self._item_ids is not None
+        assert self._in_stock_mask is not None
+        assert self.baseline is not None
 
-    assert self.item_embeddings is not None and self.item_ids is not None
-    assert self.reranker is not None
+        seen = (
+            self.user_seen_items.get(int(user_id), set())
+            if (exclude_seen and user_id is not None)
+            else set()
+        )
 
-    if int(item_id) not in self.item_id_to_idx:
-      raise KeyError(f"Item ID {item_id} not found in catalog.")
+        if self.is_cold_start_user(user_id):
+            pop_ids = self.baseline.recommend(
+                user_id=user_id,
+                top_k=top_k * 2,
+                city=city,
+                language=language,
+                exclude_seen=exclude_seen,
+            )
+            results: list[RecommendedItem] = []
+            for iid in pop_ids:
+                meta = self.catalog_map.get(iid)
+                if meta is None:
+                    continue
+                if filter_out_of_stock and int(meta.get("stock", 0)) <= 0:
+                    continue
+                score = float(self.baseline.item_scores.get(iid, 0.0))
+                results.append(self._build_item(iid, score, source="popularity_fallback"))
+                if len(results) >= top_k:
+                    break
+            return results
 
-    target_idx = self.item_id_to_idx[int(item_id)]
-    target_vec = self.item_embeddings[target_idx]
-    sims = (self.item_embeddings @ target_vec).astype(np.float32)
-    sims[target_idx] = -1e9
-    if filter_out_of_stock and self.in_stock_mask is not None:
-      sims = np.where(self.in_stock_mask, sims, -1e9)
+        mask = self._in_stock_mask.copy() if filter_out_of_stock else np.ones(len(self._item_ids), dtype=bool)
+        if seen:
+            for s_id in seen:
+                idx = self.item_id_to_idx.get(s_id)
+                if idx is not None:
+                    mask[idx] = False
 
-    best_idx = np.argsort(sims)[::-1][: top_k * 3]
-    cand_ids = [int(self.item_ids[i]) for i in best_idx]
-    cand_scores = [float(sims[i]) for i in best_idx]
+        cand_indices = np.where(mask)[0]
+        if len(cand_indices) == 0:
+            return []
 
-    return self.reranker.rerank(
-        candidate_ids=cand_ids,
-        candidate_scores=cand_scores,
-        seen_items={int(item_id)},
-        top_k=top_k,
-        filter_out_of_stock=filter_out_of_stock,
-        stage_label="keras_item_to_item",
-    )
+        scores = self.score_items(
+            user_id=user_id,
+            item_indices=cand_indices,
+            city=city,
+            device=device,
+            language=language,
+        )
+        top_order = np.argsort(scores)[::-1][:top_k]
+        return [
+            self._build_item(
+                int(self._item_ids[cand_indices[pos]]),
+                float(scores[pos]),
+                source="keras_dense_nn",
+            )
+            for pos in top_order
+        ]
+
+    def _build_item(self, item_id: int, score: float, source: str) -> RecommendedItem:
+        meta = self.catalog_map[int(item_id)]
+        return RecommendedItem(
+            item_id=int(meta["item_id"]),
+            title=str(meta.get("title", f"Item #{item_id}")),
+            category_id=int(meta.get("category_id", 0)),
+            category_name=str(meta.get("category_name", "Unknown")),
+            brand=str(meta.get("brand", "Generic")),
+            price=float(meta.get("price", 0.0)),
+            seller_id=int(meta.get("seller_id", 0)),
+            seller_name=str(meta.get("seller_name", "Marketplace Seller")),
+            stock=int(meta.get("stock", 0)),
+            score=float(score),
+            source=source,
+        )
