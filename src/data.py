@@ -17,7 +17,6 @@ NUMERIC_COLS = ["price", "stock", "item_click_rate", "user_click_rate"]
 
 
 def load_raw_tables(data_dir: Path = RAW_DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Load users, items, and impressions parquet files with Pandas."""
     users = pd.read_parquet(data_dir / "users.parquet")
     items = pd.read_parquet(data_dir / "items.parquet")
     impressions = pd.read_parquet(data_dir / "impressions.parquet")
@@ -32,7 +31,7 @@ def _build_feature_dataframe(
     user_ctr: dict[int, float],
     global_ctr: float,
 ) -> pd.DataFrame:
-    """Merge impressions with user/item tables and attach CTR features."""
+
     df = impressions_df[["user_id", "item_id"]].merge(
         users_df[["user_id", "city", "device", "language"]],
         on="user_id",
@@ -62,7 +61,7 @@ def prepare_training_data(
     test_size: float = 0.2,
     random_state: int = 42,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, ColumnTransformer, dict[str, Any]]:
-    """Load data, split train/test, fit sklearn preprocessor, and return numpy arrays."""
+
     users_df, items_df, impressions_df = load_raw_tables(data_dir)
 
     if max_samples is not None and len(impressions_df) > max_samples:
@@ -75,7 +74,6 @@ def prepare_training_data(
         stratify=impressions_df["clicked"],
     )
 
-    # Compute click-rate stats from the training split only
     global_ctr = float(train_imp["clicked"].mean())
     item_ctr = train_imp.groupby("item_id")["clicked"].mean().to_dict()
     user_ctr = train_imp.groupby("user_id")["clicked"].mean().to_dict()
@@ -112,7 +110,7 @@ def save_preprocessing_artifacts(
     stats: dict[str, Any],
     artifacts_dir: Path = ARTIFACTS_DIR,
 ) -> None:
-    """Save fitted sklearn preprocessor and CTR stats."""
+
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     joblib.dump(preprocessor, artifacts_dir / "preprocessor.joblib")
     joblib.dump(stats, artifacts_dir / "stats.joblib")
