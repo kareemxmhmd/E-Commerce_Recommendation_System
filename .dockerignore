@@ -1,0 +1,12 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+*.pyo
+.venv
+venv
+.pytest_cache
+data/processed
+data/raw/ground_truth
+tests
+README.md
