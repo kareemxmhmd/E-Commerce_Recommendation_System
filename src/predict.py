@@ -10,7 +10,6 @@ from src.data import ARTIFACTS_DIR, CATEGORICAL_COLS, NUMERIC_COLS, RAW_DATA_DIR
 
 
 class Recommender:
-    """Simple inference class that loads model.keras and recommends items."""
 
     def __init__(
         self,
@@ -26,7 +25,7 @@ class Recommender:
         self.items_df: pd.DataFrame | None = None
 
     def load(self) -> "Recommender":
-        """Load Keras model, sklearn preprocessor, and user/item catalog."""
+
         model_path = self.artifacts_dir / "model.keras"
         prep_path = self.artifacts_dir / "preprocessor.joblib"
         stats_path = self.artifacts_dir / "stats.joblib"
@@ -70,7 +69,7 @@ class Recommender:
         device: str | None = None,
         language: str | None = None,
     ) -> np.ndarray:
-        """Build feature matrix for (user, candidate_items) and predict click probabilities."""
+
         assert self.model is not None and self.preprocessor is not None
 
         user = self.users_map.get(int(user_id), {}) if user_id is not None else {}
@@ -104,7 +103,7 @@ class Recommender:
         device: str | None = None,
         language: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Return top-K recommended items sorted by predicted click probability."""
+
         assert self.items_df is not None
 
         candidates = self.items_df
@@ -135,7 +134,7 @@ class Recommender:
         user_id: int,
         candidate_item_ids: list[int],
     ) -> list[dict[str, Any]]:
-        """Score and rank a specific list of item IDs for a user."""
+
         assert self.items_df is not None
 
         candidates = self.items_df[self.items_df["item_id"].isin(candidate_item_ids)]

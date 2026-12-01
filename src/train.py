@@ -20,7 +20,7 @@ def train(
     batch_size: int = 512,
     max_samples: int | None = 200_000,
 ) -> dict[str, float]:
-    """Train the Keras Dense NN, evaluate on test data, and save artifacts."""
+
     keras.utils.set_random_seed(42)
 
     X_train, X_test, y_train, y_test, preprocessor, stats = prepare_training_data(
